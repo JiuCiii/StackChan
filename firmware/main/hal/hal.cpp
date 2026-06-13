@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
+#include "utils/ota/firmware_install_policy.h"
 #include <memory>
 #include <mooncake_log.h>
 #include <nvs_flash.h>
@@ -111,7 +112,9 @@ static void _confirm_ota_image_if_stable()
     mclog::tagInfo(_tag, "ota confirm check: partition={}, state={}", running->label, static_cast<int>(ota_state));
     if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
         mclog::tagInfo(_tag, "ota image is stable, marking current app valid");
-        esp_ota_mark_app_valid_cancel_rollback();
+        if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+            firmware_install::confirm_pending_release();
+        }
     }
 }
 

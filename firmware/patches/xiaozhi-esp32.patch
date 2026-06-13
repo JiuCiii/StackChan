@@ -271,3 +271,183 @@ index 7bc917b..874b137 100644
  };
  
  #endif // I2C_DEVICE_H
+diff --git a/main/ota.cc b/main/ota.cc
+index bcc0dc5..c05b8c2 100644
+--- a/main/ota.cc
++++ b/main/ota.cc
+@@ -13,11 +13,14 @@
+ #include <esp_efuse.h>
+ #include <esp_efuse_table.h>
+ #include <esp_heap_caps.h>
++#include <mbedtls/sha256.h>
+ #ifdef SOC_HMAC_SUPPORTED
+ #include <esp_hmac.h>
+ #endif
+ 
+ #include <cstring>
++#include <array>
++#include <cstdio>
+ #include <vector>
+ #include <sstream>
+ #include <algorithm>
+@@ -245,27 +248,22 @@ esp_err_t Ota::CheckVersion() {
+ }
+ 
+ void Ota::MarkCurrentVersionValid() {
+-    auto partition = esp_ota_get_running_partition();
+-    if (strcmp(partition->label, "factory") == 0) {
+-        ESP_LOGI(TAG, "Running from factory partition, skipping");
+-        return;
+-    }
+-
+-    ESP_LOGI(TAG, "Running partition: %s", partition->label);
+-    esp_ota_img_states_t state;
+-    if (esp_ota_get_state_partition(partition, &state) != ESP_OK) {
+-        ESP_LOGE(TAG, "Failed to get state of partition");
+-        return;
+-    }
++    // Stack Chan confirms a pending image only after the board-level health
++    // window. A version check must never cancel rollback early.
++    ESP_LOGI(TAG, "OTA validity confirmation deferred to board health check");
++}
+ 
+-    if (state == ESP_OTA_IMG_PENDING_VERIFY) {
+-        ESP_LOGI(TAG, "Marking firmware as valid");
+-        esp_ota_mark_app_valid_cancel_rollback();
++bool Ota::Upgrade(const std::string& manifest_url, std::function<void(int progress, size_t speed)> callback,
++                  firmware_install::Role role) {
++    firmware_install::Manifest manifest;
++    std::string policy_error;
++    if (!firmware_install::fetch_and_verify_manifest(manifest_url, role, manifest, policy_error)) {
++        ESP_LOGE(TAG, "Firmware authorization failed: %s", policy_error.c_str());
++        return false;
+     }
+-}
+ 
+-bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progress, size_t speed)> callback) {
+-    ESP_LOGI(TAG, "Upgrading firmware from %s", firmware_url.c_str());
++    ESP_LOGI(TAG, "Upgrading authorized %s image from %s", firmware_install::role_name(role),
++             manifest.image_url.c_str());
+     esp_ota_handle_t update_handle = 0;
+     auto update_partition = esp_ota_get_next_update_partition(NULL);
+     if (update_partition == NULL) {
+@@ -274,12 +272,18 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
+     }
+ 
+     ESP_LOGI(TAG, "Writing to partition %s at offset 0x%lx", update_partition->label, update_partition->address);
++    if (manifest.image_size > update_partition->size) {
++        ESP_LOGE(TAG, "Authorized image is too large: %u > %lu", static_cast<unsigned>(manifest.image_size),
++                 update_partition->size);
++        return false;
++    }
++
+     bool image_header_checked = false;
+     std::string image_header;
+ 
+     auto network = Board::GetInstance().GetNetwork();
+     auto http = network->CreateHttp(0);
+-    if (!http->Open("GET", firmware_url)) {
++    if (!http->Open("GET", manifest.image_url)) {
+         ESP_LOGE(TAG, "Failed to open HTTP connection");
+         return false;
+     }
+@@ -290,8 +294,9 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
+     }
+ 
+     size_t content_length = http->GetBodyLength();
+-    if (content_length == 0) {
+-        ESP_LOGE(TAG, "Failed to get content length");
++    if (content_length == 0 || content_length != manifest.image_size) {
++        ESP_LOGE(TAG, "Firmware content length mismatch: expected=%u actual=%u",
++                 static_cast<unsigned>(manifest.image_size), static_cast<unsigned>(content_length));
+         return false;
+     }
+ 
+@@ -304,6 +309,12 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
+ 
+     size_t buffer_offset = 0;  // Current data size in buffer
+     size_t total_read = 0, recent_read = 0;
++    mbedtls_sha256_context sha256;
++    mbedtls_sha256_init(&sha256);
++    if (mbedtls_sha256_starts(&sha256, 0) != 0) {
++        heap_caps_free(buffer);
++        return false;
++    }
+     auto last_calc_time = esp_timer_get_time();
+     while (true) {
+         int ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
+@@ -317,6 +328,13 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
+         recent_read += ret;
+         total_read += ret;
+         buffer_offset += ret;
++        if (ret > 0 && mbedtls_sha256_update(
++                           &sha256, reinterpret_cast<const unsigned char*>(buffer + buffer_offset - ret), ret) != 0) {
++            ESP_LOGE(TAG, "Failed to update firmware SHA-256");
++            mbedtls_sha256_free(&sha256);
++            heap_caps_free(buffer);
++            return false;
++        }
+         if (esp_timer_get_time() - last_calc_time >= 1000000 || ret == 0) {
+             size_t progress = total_read * 100 / content_length;
+             ESP_LOGI(TAG, "Progress: %u%% (%u/%u), Speed: %uB/s", progress, total_read, content_length, recent_read);
+@@ -366,6 +384,24 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
+     http->Close();
+     heap_caps_free(buffer);
+ 
++    std::array<unsigned char, 32> image_digest{};
++    if (mbedtls_sha256_finish(&sha256, image_digest.data()) != 0) {
++        mbedtls_sha256_free(&sha256);
++        esp_ota_abort(update_handle);
++        return false;
++    }
++    mbedtls_sha256_free(&sha256);
++
++    char image_digest_hex[65] = {};
++    for (size_t i = 0; i < image_digest.size(); ++i) {
++        std::snprintf(image_digest_hex + (i * 2), 3, "%02x", image_digest[i]);
++    }
++    if (manifest.image_sha256 != image_digest_hex) {
++        ESP_LOGE(TAG, "Firmware SHA-256 mismatch");
++        esp_ota_abort(update_handle);
++        return false;
++    }
++
+     esp_err_t err = esp_ota_end(update_handle);
+     if (err != ESP_OK) {
+         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
+@@ -376,6 +412,11 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
+         return false;
+     }
+ 
++    if (!firmware_install::stage_release_sequence(manifest.release_sequence)) {
++        ESP_LOGE(TAG, "Failed to stage release sequence");
++        return false;
++    }
++
+     err = esp_ota_set_boot_partition(update_partition);
+     if (err != ESP_OK) {
+         ESP_LOGE(TAG, "Failed to set boot partition: %s", esp_err_to_name(err));
+diff --git a/main/ota.h b/main/ota.h
+index 1e5d687..9c4b8dd 100644
+--- a/main/ota.h
++++ b/main/ota.h
+@@ -6,6 +6,7 @@
+ 
+ #include <esp_err.h>
+ #include "board.h"
++#include <hal/utils/ota/firmware_install_policy.h>
+ 
+ class Ota {
+ public:
+@@ -21,7 +22,10 @@ public:
+     bool HasActivationCode() { return has_activation_code_; }
+     bool HasServerTime() { return has_server_time_; }
+     bool StartUpgrade(std::function<void(int progress, size_t speed)> callback);
+-    static bool Upgrade(const std::string& firmware_url, std::function<void(int progress, size_t speed)> callback);
++    static bool Upgrade(
++        const std::string& manifest_url,
++        std::function<void(int progress, size_t speed)> callback,
++        firmware_install::Role role = firmware_install::Role::Main);
+     void MarkCurrentVersionValid();
+ 
+     const std::string& GetFirmwareVersion() const { return firmware_version_; }
