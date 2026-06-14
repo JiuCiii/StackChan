@@ -394,6 +394,7 @@ void StackChanCamera::SetExplainUrl(const std::string& url, const std::string& t
 
 bool StackChanCamera::Capture()
 {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
     }
@@ -851,8 +852,26 @@ bool StackChanCamera::Capture()
     return true;
 }
 
+bool StackChanCamera::CaptureJpeg(uint8_t quality, uint8_t** jpeg_data, size_t* jpeg_size)
+{
+    if (jpeg_data == nullptr || jpeg_size == nullptr) {
+        return false;
+    }
+    *jpeg_data = nullptr;
+    *jpeg_size = 0;
+
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (!Capture() || frame_.data == nullptr || frame_.len == 0 || frame_.width == 0 ||
+        frame_.height == 0) {
+        return false;
+    }
+    return image_to_jpeg(frame_.data, frame_.len, frame_.width, frame_.height, frame_.format,
+                         quality, jpeg_data, jpeg_size);
+}
+
 bool StackChanCamera::StreamCaptures()
 {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
     }

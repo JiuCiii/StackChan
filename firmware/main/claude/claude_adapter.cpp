@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "claude_adapter.h"
+#include "claude_camera_capture.h"
 #include "claude_command_arbiter.h"
 #include "claude_command_executor.h"
 
@@ -75,6 +76,7 @@ public:
             ESP_LOGW(kTag, "Adapter disabled: device key is not provisioned");
             return;
         }
+        init_camera_capture();
 
         httpd_config_t config = HTTPD_DEFAULT_CONFIG();
         config.max_uri_handlers = 3;
@@ -244,6 +246,9 @@ private:
             !arbitration_request.low_power_light) {
             return send_result(request, command_id, "rejected", "low_power_light_required",
                                "409 Conflict");
+        }
+        if (command_type == CommandType::TakePhoto) {
+            return ClaudeCameraCapture::GetInstance().Handle(request, command_id);
         }
         if (!ClaudeCommandExecutor::GetInstance().Dispatch(std::move(arbitration_request))) {
             return send_result(request, command_id, "rejected", "command_not_implemented",

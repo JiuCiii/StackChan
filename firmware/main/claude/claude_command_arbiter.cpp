@@ -79,7 +79,8 @@ struct ArbiterData {
     bool sleeping = false;
     bool external_dance = false;
     bool external_app_control = false;
-    bool camera_busy = false;
+    bool external_camera_busy = false;
+    bool claude_camera_busy = false;
     int64_t external_dance_until_us = 0;
     int64_t external_app_control_until_us = 0;
     size_t head_touch_connection = 0;
@@ -252,7 +253,7 @@ void ClaudeCommandArbiter::Init()
     state.video_mode_connection = GetHAL().onWsVideoModeChange.connect([](bool enabled) {
         auto& callback_state = data();
         std::lock_guard<std::mutex> callback_lock(callback_state.mutex);
-        callback_state.camera_busy = enabled;
+        callback_state.external_camera_busy = enabled;
     });
     state.initialized = true;
     ESP_LOGI(kTag, "Command arbiter ready");
@@ -275,10 +276,13 @@ ArbitrationResult ClaudeCommandArbiter::Route(ArbitrationRequest request)
             result = {ArbitrationAction::Reject, runtime_state, "no_claude_action"};
         }
     } else {
-        result = Evaluate(runtime_state, request.type, request.wake, state.camera_busy);
+        result = Evaluate(runtime_state, request.type, request.wake,
+                          state.external_camera_busy || state.claude_camera_busy);
     }
     if (result.action == ArbitrationAction::Queue) {
         result = enqueue_locked(state, std::move(request), runtime_state, now_us);
+    } else if (result.action == ArbitrationAction::Execute && request.type == CommandType::TakePhoto) {
+        state.claude_camera_busy = true;
     }
     ESP_LOGI(kTag, "Route id=%s state=%s action=%s", command_id.c_str(),
              runtime_state_name(runtime_state), arbitration_action_name(result.action));
@@ -297,7 +301,9 @@ bool ClaudeCommandArbiter::PopNextReady(ArbitrationRequest& request)
 
     const RuntimeState runtime_state = current_state_locked(state, now_us);
     const ArbitrationRequest& queued = state.queue.front().request;
-    const ArbitrationResult result = Evaluate(runtime_state, queued.type, queued.wake, state.camera_busy);
+    const ArbitrationResult result =
+        Evaluate(runtime_state, queued.type, queued.wake,
+                 state.external_camera_busy || state.claude_camera_busy);
     if (result.action != ArbitrationAction::Execute && result.action != ArbitrationAction::Merge) {
         return false;
     }
@@ -369,6 +375,13 @@ void ClaudeCommandArbiter::SetClaudeDance(bool active)
     auto& state = data();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.claude_dance = active;
+}
+
+void ClaudeCommandArbiter::ReleaseClaudeCamera()
+{
+    auto& state = data();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.claude_camera_busy = false;
 }
 
 void ClaudeCommandArbiter::SetExternalDance(bool active, uint32_t timeout_ms)

@@ -5,6 +5,7 @@
 #include <lvgl.h>
 #include <thread>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <freertos/FreeRTOS.h>
@@ -43,6 +44,7 @@ private:
     std::string explain_url_;
     std::string explain_token_;
     std::thread encoder_thread_;
+    std::recursive_mutex capture_mutex_;
 
 public:
     StackChanCamera(const esp_video_init_config_t& config);
@@ -50,6 +52,7 @@ public:
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);
     virtual bool Capture() override;
+    bool CaptureJpeg(uint8_t quality, uint8_t** jpeg_data, size_t* jpeg_size);
     bool StreamCaptures();
 
     // 翻转控制函数

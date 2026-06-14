@@ -682,6 +682,9 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
             action_cancel = cancel;
             break;
         }
+        case CommandType::TakePhoto:
+            valid = true;
+            break;
         case CommandType::RestoreIdle:
             valid = true;
             break;

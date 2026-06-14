@@ -42,7 +42,11 @@ def main() -> int:
     executor = (repo / "firmware/main/claude/claude_command_executor.cpp").read_text(encoding="utf-8")
     adapter = (repo / "firmware/main/claude/claude_adapter.cpp").read_text(encoding="utf-8")
     arbiter = (repo / "firmware/main/claude/claude_command_arbiter.cpp").read_text(encoding="utf-8")
+    camera = (repo / "firmware/main/claude/claude_camera_capture.cpp").read_text(encoding="utf-8")
     hal = (repo / "firmware/main/hal/hal.cpp").read_text(encoding="utf-8")
+    camera_driver = (repo / "firmware/main/hal/board/stackchan_camera.cc").read_text(encoding="utf-8")
+    camera_header = (repo / "firmware/main/hal/board/stackchan_camera.h").read_text(encoding="utf-8")
+    websocket = (repo / "firmware/main/hal/hal_ws_avatar.cpp").read_text(encoding="utf-8")
     runner = Runner()
 
     def all_commands_use_arbiter_then_executor() -> str:
@@ -315,12 +319,92 @@ def main() -> int:
 
     runner.run("bridge_disconnect_preserves_original_audio_state", bridge_disconnect_is_non_destructive)
 
-    def unsupported_stays_closed() -> str:
-        require('"command_not_implemented"' in executor and '"command_not_implemented"' in adapter,
-                "unimplemented commands do not fail closed")
-        return "camera remains unavailable rather than falling through"
+    def camera_authenticated_and_arbitrated() -> str:
+        require("command_type == CommandType::TakePhoto" in adapter,
+                "authenticated camera route missing")
+        require(adapter.index("ClaudeCommandArbiter::GetInstance().Route") <
+                adapter.index("ClaudeCameraCapture::GetInstance().Handle"),
+                "camera can execute before arbitration")
+        require("case CommandType::TakePhoto" in executor and "valid = true" in executor,
+                "take_photo validation missing")
+        return "take_photo uses the authenticated command endpoint and the shared arbiter"
 
-    runner.run("later_command_groups_remain_closed", unsupported_stays_closed)
+    runner.run("camera_authenticated_single_route", camera_authenticated_and_arbitrated)
+
+    def camera_single_flight() -> str:
+        markers = (
+            "external_camera_busy",
+            "claude_camera_busy",
+            "state.claude_camera_busy = true",
+            "ReleaseClaudeCamera",
+            '"camera_busy"',
+        )
+        require(all(marker in arbiter for marker in markers),
+                "atomic camera ownership lifecycle is incomplete")
+        require("state.request_pending" in camera,
+                "camera worker does not reject a second in-flight request")
+        start_stream = websocket.split("case DataType::StartCameraStream", 1)[1].split("break;", 1)[0]
+        stop_stream = websocket.split("case DataType::StopCameraStream", 1)[1].split("break;", 1)[0]
+        require("onWsVideoModeChange.emit(true)" in start_stream and
+                "onWsVideoModeChange.emit(false)" in stop_stream,
+                "actual camera stream start/stop does not drive occupancy")
+        require("std::recursive_mutex capture_mutex_" in camera_header,
+                "stock camera paths do not share a capture mutex")
+        require(camera_driver.count("std::lock_guard<std::recursive_mutex> lock(capture_mutex_)") >= 3,
+                "capture, stream, and JPEG encoding are not serialized")
+        return "actual stock stream and Claude photo ownership are separate and frame access is serialized"
+
+    runner.run("camera_atomic_single_flight", camera_single_flight)
+
+    def camera_timeout_contract() -> str:
+        require("kCaptureTimeoutTicks = pdMS_TO_TICKS(kCaptureTimeoutUs / 1000)" in camera and
+                "kCaptureTimeoutUs = 15LL * 1000 * 1000" in camera,
+                "15-second capture/response timeout missing")
+        require("state.abandoned = true" in camera,
+                "timed-out capture is not marked for safe deferred release")
+        require("vTaskDelete" not in camera,
+                "timeout force-deletes the camera worker inside a driver call")
+        return "capture and response are bounded to 15 seconds without killing the original driver call"
+
+    runner.run("camera_15_second_safe_timeout", camera_timeout_contract)
+
+    def original_buffer_and_bounded_jpeg() -> str:
+        markers = (
+            "camera->CaptureJpeg(",
+            "image_to_jpeg(",
+            "kMaxJpegResponseBytes = 256 * 1024",
+            "httpd_resp_send(request",
+        )
+        require(all(marker in camera + camera_driver for marker in markers),
+                "original buffer or bounded JPEG response contract missing")
+        require("std::memcpy" not in camera and "std::vector<uint8_t>" not in camera,
+                "camera copies the completed JPEG into a second full response buffer")
+        return "one stock frame becomes one capped JPEG allocation with no second full response copy"
+
+    runner.run("camera_reuses_original_buffer_and_caps_response", original_buffer_and_bounded_jpeg)
+
+    def camera_failure_is_non_destructive() -> str:
+        forbidden = ("esp_restart", "SetDeviceState", "CloseAudioChannel", "ResetDecoder", "Stop()")
+        require(not any(marker in camera for marker in forbidden),
+                "camera failure mutates original AI/audio or reboots")
+        require('"camera_capture_failed"' in camera and '"jpeg_encode_failed"' in camera,
+                "camera allocation/capture failures are not returned cleanly")
+        return "capture and encode failures return errors without rebooting or clearing original audio"
+
+    runner.run("camera_failure_preserves_original_system", camera_failure_is_non_destructive)
+
+    def camera_audio_peak_controls() -> str:
+        require("kDeviceStateListening" in arbiter and "kDeviceStateSpeaking" in arbiter,
+                "original audio ownership not represented")
+        require("SetClaudeSpeaking" in arbiter and "TakePhoto" in arbiter,
+                "Claude audio and camera conflicts are not represented")
+        require('xTaskCreatePinnedToCoreWithCaps(camera_worker, "claude_camera", 4096' in camera,
+                "camera worker does not use a bounded PSRAM stack")
+        require("MALLOC_CAP_SPIRAM" in camera,
+                "camera worker stack is not assigned to PSRAM")
+        return "active original/Claude speech blocks photo and camera worker stack stays in PSRAM"
+
+    runner.run("camera_audio_concurrency_peak_control", camera_audio_peak_controls)
 
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     args.output_json.write_text(

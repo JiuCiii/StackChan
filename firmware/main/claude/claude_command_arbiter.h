@@ -91,6 +91,7 @@ public:
 
     void SetClaudeSpeaking(bool active);
     void SetClaudeDance(bool active);
+    void ReleaseClaudeCamera();
     void SetExternalDance(bool active, uint32_t timeout_ms = 0);
     void SetExternalAppControl(bool active, uint32_t timeout_ms = 0);
     void SetSleeping(bool active);

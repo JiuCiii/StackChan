@@ -208,6 +208,7 @@ public:
                 // }
                 case DataType::StartCameraStream: {
                     ESP_LOGI(_tag.c_str(), "Start Camera Stream");
+                    GetHAL().onWsVideoModeChange.emit(true);
                     setStreamingEnabled(true);
                     _websocket->Send("camera stream started");
                     break;
@@ -215,6 +216,7 @@ public:
                 case DataType::StopCameraStream: {
                     ESP_LOGI(_tag.c_str(), "Stop Camera Stream");
                     setStreamingEnabled(false);
+                    GetHAL().onWsVideoModeChange.emit(false);
                     _websocket->Send("camera stream stopped");
                     break;
                 }
@@ -304,13 +306,11 @@ public:
                 }
                 case DataType::VideoModeOn: {
                     ESP_LOGI(_tag.c_str(), "VideoModeOn");
-                    GetHAL().onWsVideoModeChange.emit(true);
                     _is_video_mode = true;
                     break;
                 }
                 case DataType::VideoModeOff: {
                     ESP_LOGI(_tag.c_str(), "VideoModeOff");
-                    GetHAL().onWsVideoModeChange.emit(false);
                     _is_video_mode = false;
                     break;
                 }
