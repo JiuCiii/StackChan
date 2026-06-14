@@ -8,6 +8,9 @@ file(GLOB_RECURSE STACK_CHAN_SOURCES
     "assets/*.c"
     "assets/*.cc"
     "assets/*.cpp"
+    "claude/*.c"
+    "claude/*.cc"
+    "claude/*.cpp"
     "hal/*.c"
     "hal/*.cc"
     "hal/*.cpp"
@@ -309,6 +312,7 @@ idf_component_register(SRCS ${SOURCES}
                         spi_flash
                         console
                         efuse
+                        esp_http_server
                         mbedtls
                         bt
                         fatfs

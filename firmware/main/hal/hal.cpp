@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
+#include "claude/claude_adapter.h"
 #include "utils/ota/firmware_install_policy.h"
 #include <memory>
 #include <mooncake_log.h>
@@ -41,6 +42,7 @@ void Hal::init()
     imu_init();
     servo_init();
     lvgl_init();
+    claude::init_adapter();
 }
 
 /* -------------------------------------------------------------------------- */
