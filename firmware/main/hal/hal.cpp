@@ -6,6 +6,7 @@
 #include "hal.h"
 #include "claude/claude_adapter.h"
 #include "claude/claude_command_arbiter.h"
+#include "claude/claude_touch_event_hook.h"
 #include "utils/ota/firmware_install_policy.h"
 #include <memory>
 #include <mooncake_log.h>
@@ -44,6 +45,7 @@ void Hal::init()
     servo_init();
     lvgl_init();
     claude::init_command_arbiter();
+    claude::init_touch_event_hook();
     claude::init_adapter();
 }
 
