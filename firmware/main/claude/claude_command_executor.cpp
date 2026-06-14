@@ -14,6 +14,7 @@
 #include <esp_heap_caps.h>
 #include <audio_service.h>
 #include <ogg_demuxer.h>
+#include <stackchan/modifiers/dance.h>
 #include <stackchan/modifiers/speaking.h>
 #include <stackchan/modifiers/timed.h>
 #include <stackchan/stackchan.h>
@@ -45,6 +46,8 @@ constexpr int kMaxSpeed = 500;
 constexpr size_t kMaxSpeechCharacters = 300;
 constexpr size_t kMaxSpeechPackets = 1000;
 constexpr uint32_t kMaxSpeechPlaybackMs = 60000;
+constexpr uint32_t kMaxActionDurationMs = 30000;
+constexpr uint32_t kActionDeadlineGraceMs = 5000;
 
 struct Rgb {
     uint8_t r = 0;
@@ -56,8 +59,10 @@ struct OwnedEffects {
     int emotion_modifier_id = -1;
     int light_modifier_id = -1;
     int speech_modifier_id = -1;
+    int action_modifier_id = -1;
     uint32_t emotion_generation = 0;
     uint32_t light_generation = 0;
+    uint32_t action_generation = 0;
 };
 
 struct SpeechWorkerState {
@@ -192,6 +197,27 @@ bool parse_emotion(std::string_view value, stackchan::avatar::Emotion& emotion)
     return true;
 }
 
+const stackchan::animation::KeyframeSequence* parse_action_sequence(std::string_view value)
+{
+    if (value == "happy") return &stackchan::DanceModifier::Happy;
+    if (value == "robot") return &stackchan::DanceModifier::Robot;
+    if (value == "panic") return &stackchan::DanceModifier::Panic;
+    if (value == "look_around") return &stackchan::DanceModifier::LookAround;
+    return nullptr;
+}
+
+uint32_t sequence_duration_ms(const stackchan::animation::KeyframeSequence& sequence)
+{
+    uint32_t duration_ms = 0;
+    for (const auto& keyframe : sequence) {
+        if (keyframe.durationMs > kMaxActionDurationMs - duration_ms) {
+            return kMaxActionDurationMs + 1;
+        }
+        duration_ms += keyframe.durationMs;
+    }
+    return duration_ms;
+}
+
 class ClaudeEmotionModifier : public stackchan::TimedEventModifier {
 public:
     ClaudeEmotionModifier(stackchan::avatar::Emotion emotion, uint32_t duration_ms, uint32_t generation)
@@ -282,6 +308,60 @@ private:
     bool started_ = false;
 };
 
+class ClaudeDanceModifier : public stackchan::Modifier {
+public:
+    ClaudeDanceModifier(const stackchan::animation::KeyframeSequence& sequence, uint32_t declared_duration_ms,
+                        uint32_t generation)
+        : timeline_(sequence, false),
+          deadline_us_(esp_timer_get_time() +
+                       static_cast<int64_t>(declared_duration_ms + kActionDeadlineGraceMs) * 1000),
+          generation_(generation)
+    {
+        timeline_.start();
+    }
+
+    void _update(stackchan::Modifiable& stackchan) override
+    {
+        timeline_.update();
+        if (timeline_.isFinished()) {
+            Finish(stackchan, false);
+        } else if (esp_timer_get_time() >= deadline_us_) {
+            Finish(stackchan, true);
+        }
+    }
+
+    void Cancel(stackchan::Modifiable& stackchan)
+    {
+        timeline_.stop();
+        stackchan.motion().goHome(kMaxSpeed);
+    }
+
+private:
+    void Finish(stackchan::Modifiable& stackchan, bool timed_out)
+    {
+        timeline_.stop();
+        stackchan.motion().goHome(kMaxSpeed);
+        if (timed_out) {
+            ESP_LOGW(kTag, "Claude action exceeded declared duration plus 5 seconds");
+        }
+        ReleaseOwnership();
+        requestDestroy();
+    }
+
+    void ReleaseOwnership()
+    {
+        auto& effects = owned_effects();
+        if (effects.action_generation == generation_) {
+            effects.action_modifier_id = -1;
+            ClaudeCommandArbiter::GetInstance().SetClaudeDance(false);
+        }
+    }
+
+    stackchan::animation::Timeline timeline_;
+    int64_t deadline_us_ = 0;
+    uint32_t generation_ = 0;
+};
+
 template <typename T>
 void cancel_owned_modifier(int& modifier_id, stackchan::Modifiable& stackchan)
 {
@@ -347,9 +427,26 @@ void execute_request(ArbitrationRequest request)
                 left, right, duration_ms, effects.light_generation));
             break;
         }
+        case CommandType::RunAction: {
+            if (request.action_cancel) {
+                cancel_owned_modifier<ClaudeDanceModifier>(effects.action_modifier_id, stackchan);
+                ClaudeCommandArbiter::GetInstance().SetClaudeDance(false);
+                break;
+            }
+            cJSON* value = cJSON_GetObjectItemCaseSensitive(root, "action");
+            const auto* sequence = parse_action_sequence(value->valuestring);
+            const uint32_t declared_duration_ms = sequence_duration_ms(*sequence);
+            ++effects.action_generation;
+            effects.action_modifier_id =
+                stackchan.addModifier(std::make_unique<ClaudeDanceModifier>(
+                    *sequence, declared_duration_ms, effects.action_generation));
+            break;
+        }
         case CommandType::RestoreIdle:
             cancel_owned_modifier<ClaudeEmotionModifier>(effects.emotion_modifier_id, stackchan);
             cancel_owned_modifier<ClaudeLightModifier>(effects.light_modifier_id, stackchan);
+            cancel_owned_modifier<ClaudeDanceModifier>(effects.action_modifier_id, stackchan);
+            ClaudeCommandArbiter::GetInstance().SetClaudeDance(false);
             stackchan.motion().goHome(kMaxSpeed);
             break;
         default:
@@ -530,6 +627,7 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
     bool valid = false;
     const char* error = "invalid_parameters";
     size_t speech_characters = 0;
+    bool action_cancel = false;
     switch (type) {
         case CommandType::Speak: {
             cJSON* text = cJSON_GetObjectItemCaseSensitive(root, "text");
@@ -570,6 +668,20 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
                     parse_duration(root, duration_ms);
             break;
         }
+        case CommandType::RunAction: {
+            cJSON* value = cJSON_GetObjectItemCaseSensitive(root, "action");
+            const std::string_view action =
+                cJSON_IsString(value) && value->valuestring != nullptr ? value->valuestring : "";
+            const auto* sequence = parse_action_sequence(action);
+            const uint32_t declared_duration_ms =
+                sequence != nullptr ? sequence_duration_ms(*sequence) : 0;
+            const bool cancel = action == "cancel";
+            valid = cancel || (sequence != nullptr && declared_duration_ms > 0 &&
+                               declared_duration_ms <= kMaxActionDurationMs);
+            error = valid ? "" : "unknown_action";
+            action_cancel = cancel;
+            break;
+        }
         case CommandType::RestoreIdle:
             valid = true;
             break;
@@ -579,7 +691,7 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
     }
 
     cJSON_Delete(root);
-    return {valid, valid ? "" : error, ttl_ms, speech_characters};
+    return {valid, valid ? "" : error, ttl_ms, speech_characters, action_cancel};
 }
 
 bool ClaudeCommandExecutor::ValidateSpeechAudio(const SpeechAudioPayload& audio,
@@ -650,9 +762,13 @@ bool ClaudeCommandExecutor::Dispatch(ArbitrationRequest request)
             return true;
         }
         case CommandType::SetHeadPose:
+        case CommandType::RunAction:
         case CommandType::SetEmotion:
         case CommandType::SetLight:
         case CommandType::RestoreIdle:
+            if (request.type == CommandType::RunAction && !request.action_cancel) {
+                ClaudeCommandArbiter::GetInstance().SetClaudeDance(true);
+            }
             Application::GetInstance().Schedule(
                 [request = std::move(request)]() mutable { execute_request(std::move(request)); });
             return true;

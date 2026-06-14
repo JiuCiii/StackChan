@@ -17,6 +17,7 @@ struct CommandValidationResult {
     const char* error_code = "invalid_command";
     uint32_t ttl_ms = 30000;
     size_t speech_characters = 0;
+    bool action_cancel = false;
 };
 
 class ClaudeCommandExecutor {

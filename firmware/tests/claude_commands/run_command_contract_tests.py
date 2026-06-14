@@ -51,11 +51,79 @@ def main() -> int:
         require(adapter.index("ClaudeCommandArbiter::GetInstance().Route") <
                 adapter.index("ClaudeCommandExecutor::GetInstance().Dispatch"),
                 "executor may run before arbitration")
-        for command in ("SetHeadPose", "SetEmotion", "SetLight", "RestoreIdle"):
+        for command in ("SetHeadPose", "RunAction", "SetEmotion", "SetLight", "RestoreIdle"):
             require(f"case CommandType::{command}" in executor, f"missing executor route: {command}")
-        return "all four commands validate, arbitrate, and only then dispatch"
+        return "all implemented commands validate, arbitrate, and only then dispatch"
 
-    runner.run("all_four_commands_use_single_arbiter", all_commands_use_arbiter_then_executor)
+    runner.run("all_commands_use_single_arbiter", all_commands_use_arbiter_then_executor)
+
+    def action_whitelist_and_original_sequences() -> str:
+        for action, sequence in (
+            ("happy", "Happy"),
+            ("robot", "Robot"),
+            ("panic", "Panic"),
+            ("look_around", "LookAround"),
+        ):
+            require(f'value == "{action}"' in executor, f"action not whitelisted: {action}")
+            require(f"DanceModifier::{sequence}" in executor, f"original sequence not reused: {sequence}")
+        require('"unknown_action"' in executor, "unknown action does not fail closed")
+        require("parse_sequence_from_json" not in executor, "Claude accepts arbitrary keyframe JSON")
+        require("kMaxActionDurationMs = 30000" in executor, "30-second action cap missing")
+        return "four finite original sequences are whitelisted; arbitrary keyframes and unknown actions are rejected"
+
+    runner.run("action_whitelist_reuses_original_sequences", action_whitelist_and_original_sequences)
+
+    def dance_ownership_and_conflicts() -> str:
+        require("SetClaudeDance(true)" in executor and "SetClaudeDance(false)" in executor,
+                "Claude dance ownership lifecycle missing")
+        require("state.claude_dance" in arbiter, "arbiter does not observe Claude dance ownership")
+        require('return {ArbitrationAction::Reject, state, "busy"}' in arbiter,
+                "dance conflicts do not return busy")
+        return "dance owns the action slot and the conflict matrix rejects head pose and a second dance"
+
+    runner.run("dance_exclusive_ownership_and_busy_conflicts", dance_ownership_and_conflicts)
+
+    def explicit_cancel_is_owned_only() -> str:
+        markers = (
+            'action == "cancel"',
+            "request.action_cancel",
+            "cancel_owned_modifier<ClaudeDanceModifier>",
+            "effects.action_modifier_id",
+            '"no_claude_action"',
+        )
+        require(all(marker in executor + arbiter for marker in markers),
+                "explicit Claude-only cancellation contract incomplete")
+        require("_dance_modifier_id" not in executor, "Claude cancellation reaches original App dance ID")
+        require("clearModifiers(" not in executor, "Claude cancellation clears all modifiers")
+        cancel_body = executor.split("void Cancel(stackchan::Modifiable& stackchan)", 3)[3].split("private:", 1)[0]
+        require("ReleaseOwnership()" not in cancel_body,
+                "cancel clears the owned ID before removeModifier can use it")
+        return "cancel executes only for an active Claude owner and removes only its recorded modifier"
+
+    runner.run("explicit_cancel_removes_only_claude_modifier", explicit_cancel_is_owned_only)
+
+    def dance_deadline_and_home() -> str:
+        markers = (
+            "sequence_duration_ms",
+            "kActionDeadlineGraceMs = 5000",
+            "declared_duration_ms + kActionDeadlineGraceMs",
+            "timeline_.stop()",
+            "stackchan.motion().goHome(kMaxSpeed)",
+            "exceeded declared duration plus 5 seconds",
+        )
+        require(all(marker in executor for marker in markers), "dance deadline or forced home missing")
+        return "natural sequence duration is declared, with a +5-second hard stop and home recovery"
+
+    runner.run("dance_declared_duration_plus_5s_hard_stop", dance_deadline_and_home)
+
+    def original_app_bug_boundary() -> str:
+        require("notify_external_dance" not in executor,
+                "Claude executor mutates original phone dance ownership")
+        require("_dance_modifier_id" not in executor,
+                "Claude executor attempts to fix or cancel the original App dance")
+        return "Claude cancellation is isolated and makes no claim to fix the original phone App dance bug"
+
+    runner.run("original_phone_dance_bug_not_claimed_or_modified", original_app_bug_boundary)
 
     def pose_bounds() -> str:
         markers = (
@@ -250,7 +318,7 @@ def main() -> int:
     def unsupported_stays_closed() -> str:
         require('"command_not_implemented"' in executor and '"command_not_implemented"' in adapter,
                 "unimplemented commands do not fail closed")
-        return "action and camera groups remain unavailable rather than falling through"
+        return "camera remains unavailable rather than falling through"
 
     runner.run("later_command_groups_remain_closed", unsupported_stays_closed)
 

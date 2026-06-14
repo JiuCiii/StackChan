@@ -226,6 +226,7 @@ private:
             .command_id = command_id,
             .type = command_type,
             .body = body,
+            .action_cancel = validation.action_cancel,
             .wake = wake_requested,
             .low_power_light = command_type == CommandType::SetLight &&
                                ClaudeCommandExecutor::GetInstance().IsLowPowerLight(body),

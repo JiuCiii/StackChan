@@ -69,6 +69,7 @@ struct ArbitrationRequest {
     std::string body;
     std::shared_ptr<SpeechAudioPayload> speech_audio;
     size_t speech_characters = 0;
+    bool action_cancel = false;
     bool wake = false;
     bool low_power_light = false;
     uint32_t ttl_ms = 30000;

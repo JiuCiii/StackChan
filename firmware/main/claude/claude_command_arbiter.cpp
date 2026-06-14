@@ -265,7 +265,18 @@ ArbitrationResult ClaudeCommandArbiter::Route(ArbitrationRequest request)
     std::lock_guard<std::mutex> lock(state.mutex);
     const RuntimeState runtime_state = current_state_locked(state, now_us);
     const std::string command_id = request.command_id;
-    ArbitrationResult result = Evaluate(runtime_state, request.type, request.wake, state.camera_busy);
+    ArbitrationResult result;
+    if (request.type == CommandType::RunAction && request.action_cancel) {
+        if (runtime_state == RuntimeState::Critical) {
+            result = {ArbitrationAction::Reject, runtime_state, "device_state_blocked"};
+        } else if (state.claude_dance) {
+            result = {ArbitrationAction::Execute, runtime_state, ""};
+        } else {
+            result = {ArbitrationAction::Reject, runtime_state, "no_claude_action"};
+        }
+    } else {
+        result = Evaluate(runtime_state, request.type, request.wake, state.camera_busy);
+    }
     if (result.action == ArbitrationAction::Queue) {
         result = enqueue_locked(state, std::move(request), runtime_state, now_us);
     }
