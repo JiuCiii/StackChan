@@ -77,7 +77,7 @@ class AuthModel:
             return "invalid_json"
         if not isinstance(command, dict) or command.get("type") not in COMMANDS:
             return "unknown_command"
-        return "adapter_not_ready"
+        return "authenticated"
 
 
 class Runner:
@@ -112,6 +112,9 @@ def main() -> int:
     source = (
         args.repo.resolve() / "firmware/main/claude/claude_adapter.cpp"
     ).read_text(encoding="utf-8")
+    routing_source = (
+        args.repo.resolve() / "firmware/main/claude/claude_command_arbiter.cpp"
+    ).read_text(encoding="utf-8")
     runner = Runner()
     key = bytes(range(32))
     now = 1_800_000_000
@@ -135,7 +138,8 @@ def main() -> int:
         missing = [marker for marker in markers if marker not in source]
         require(not missing, "production contract markers missing: " + repr(missing))
         for command in COMMANDS:
-            require(f'"{command}"' in source, f"command missing from whitelist: {command}")
+            require(f'"{command}"' in routing_source, f"command missing from whitelist: {command}")
+        require("ClaudeCommandArbiter::GetInstance().Route" in source, "authenticated route missing")
         return "production endpoint, limits, headers, canonical form, and whitelist match"
 
     runner.run("production_source_contract", source_contract)
@@ -156,7 +160,7 @@ def main() -> int:
         result = model.authorize(
             command_id, now, nonce, body, model.sign(command_id, now, nonce, body), now
         )
-        require(result == "adapter_not_ready", result)
+        require(result == "authenticated", result)
         return "valid authenticated command reaches the adapter boundary"
 
     runner.run("valid_authenticated_request", valid_authenticated_request)
@@ -207,7 +211,7 @@ def main() -> int:
         signature = model.sign(command_id, now, nonce, body)
         first = model.authorize(command_id, now, nonce, body, signature, now)
         second = model.authorize(command_id, now, nonce, body, signature, now)
-        require(first == "adapter_not_ready" and second == "replay_detected", f"{first}, {second}")
+        require(first == "authenticated" and second == "replay_detected", f"{first}, {second}")
         return "duplicate command ID and nonce rejected"
 
     runner.run("replay_rejected", replay_rejected)

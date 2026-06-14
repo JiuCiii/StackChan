@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "app_avatar.h"
+#include "claude/claude_command_arbiter.h"
 #include "view/ws_call.h"
 #include <hal/hal.h>
 #include <mooncake.h>
@@ -91,6 +92,7 @@ void AppAvatar::onOpen()
 
     /* ------------------------------- BLE events ------------------------------- */
     GetHAL().onBleAvatarData.connect([&](const char* data) {
+        claude::notify_external_app_control(true, 2000);
         std::lock_guard<std::mutex> lock(_mutex);
         if (_ble_avatar_data.update_flag) {
             return;
@@ -100,6 +102,7 @@ void AppAvatar::onOpen()
     });
 
     GetHAL().onBleMotionData.connect([&](const char* data) {
+        claude::notify_external_app_control(true, 2000);
         std::lock_guard<std::mutex> lock(_mutex);
         if (_ble_motion_data.update_flag) {
             return;
@@ -111,12 +114,14 @@ void AppAvatar::onOpen()
     /* ---------------------------- Websocket events ---------------------------- */
     // Avatar control
     GetHAL().onWsAvatarData.connect([&](std::string_view data) {
+        claude::notify_external_app_control(true, 2000);
         LvglLockGuard lvgl_lock;
         GetStackChan().updateAvatarFromJson(data.data());
     });
 
     // Motion control
     GetHAL().onWsMotionData.connect([&](std::string_view data) {
+        claude::notify_external_app_control(true, 2000);
         LvglLockGuard lvgl_lock;
         check_auto_angle_sync_mode();
         GetStackChan().updateMotionFromJson(data.data());
@@ -206,6 +211,7 @@ void AppAvatar::onOpen()
         LvglLockGuard lvgl_lock;
         auto sequence = stackchan::animation::parse_sequence_from_json(data.data());
         if (!sequence.empty()) {
+            claude::notify_external_dance(true, 35000);
             if (_dance_modifier_id >= 0) {
                 GetStackChan().removeModifier(_dance_modifier_id);
             }
@@ -251,6 +257,7 @@ void AppAvatar::onRunning()
         if (_dance_modifier_id >= 0) {
             GetStackChan().removeModifier(_dance_modifier_id);
             _dance_modifier_id = -1;
+            claude::notify_external_dance(false);
             mclog::tagInfo(getAppInfo().name, "dance modifier removed");
         }
     }
@@ -264,6 +271,8 @@ void AppAvatar::onRunning()
 void AppAvatar::onClose()
 {
     mclog::tagInfo(getAppInfo().name, "on close");
+    claude::notify_external_dance(false);
+    claude::notify_external_app_control(false);
 
     {
         LvglLockGuard lock;

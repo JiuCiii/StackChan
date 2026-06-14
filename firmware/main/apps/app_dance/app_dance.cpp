@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "app_dance.h"
+#include "claude/claude_command_arbiter.h"
 #include <hal/hal.h>
 #include <mooncake.h>
 #include <mooncake_log.h>
@@ -35,6 +36,7 @@ void AppDance::onCreate()
 void AppDance::onOpen()
 {
     mclog::tagInfo(getAppInfo().name, "on open");
+    claude::notify_external_app_control(true);
 
     // Create loading page
     std::unique_ptr<view::LoadingPage> loading_page;
@@ -124,6 +126,7 @@ void AppDance::onRunning()
 void AppDance::onClose()
 {
     mclog::tagInfo(getAppInfo().name, "on close");
+    claude::notify_external_app_control(false);
 
     {
         LvglLockGuard lock;

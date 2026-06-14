@@ -8,6 +8,7 @@
 #include "i2c_device.h"
 #include "axp2101.h"
 #include "settings.h"
+#include "claude/claude_command_arbiter.h"
 
 #include <esp_log.h>
 #include <driver/i2c_master.h>
@@ -295,10 +296,12 @@ private:
 
         power_save_timer_ = new PowerSaveTimer(-1, seconds_to_sleep, seconds_to_shutdown);
         power_save_timer_->OnEnterSleepMode([this]() {
+            claude::notify_sleep_state(true);
             GetDisplay()->SetPowerSaveMode(true);
             // GetBacklight()->SetBrightness(10);
         });
         power_save_timer_->OnExitSleepMode([this]() {
+            claude::notify_sleep_state(false);
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness();
         });

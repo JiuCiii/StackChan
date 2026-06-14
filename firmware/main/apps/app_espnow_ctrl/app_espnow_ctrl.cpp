@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "app_espnow_ctrl.h"
+#include "claude/claude_command_arbiter.h"
 #include "view/page_selector.h"
 #include "view/view.h"
 #include <hal/hal.h>
@@ -47,6 +48,7 @@ static bool _is_receiver = false;
 void AppEspnowControl::onOpen()
 {
     mclog::tagInfo(getAppInfo().name, "on open");
+    claude::notify_external_app_control(true);
 
     // Default setup
     _receiver_id  = 1;
@@ -250,6 +252,7 @@ void AppEspnowControl::onRunning()
 void AppEspnowControl::onClose()
 {
     mclog::tagInfo(getAppInfo().name, "on close");
+    claude::notify_external_app_control(false);
 
     LvglLockGuard lock;
 

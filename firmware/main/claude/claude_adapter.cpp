@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "claude_adapter.h"
+#include "claude_command_arbiter.h"
 
 #include <cJSON.h>
 #include <esp_http_server.h>
@@ -175,15 +176,32 @@ private:
             return send_result(request, command_id, "rejected", "invalid_json", "400 Bad Request");
         }
         cJSON* type = cJSON_GetObjectItemCaseSensitive(root, "type");
-        const bool known_command = cJSON_IsString(type) && type->valuestring != nullptr &&
-                                   is_known_command(type->valuestring);
+        const CommandType command_type =
+            cJSON_IsString(type) && type->valuestring != nullptr ? parse_command_type(type->valuestring)
+                                                                 : CommandType::Unknown;
+        cJSON* wake = cJSON_GetObjectItemCaseSensitive(root, "wake");
+        const bool wake_requested = cJSON_IsTrue(wake);
         cJSON_Delete(root);
-        if (!known_command) {
+        if (command_type == CommandType::Unknown) {
             return send_result(request, command_id, "rejected", "unknown_command", "400 Bad Request");
         }
 
         ESP_LOGI(kTag, "Command authenticated: id=%s", command_id.c_str());
-        return send_result(request, command_id, "rejected", "adapter_not_ready",
+        ArbitrationRequest arbitration_request = {
+            .command_id = command_id,
+            .type = command_type,
+            .body = body,
+            .wake = wake_requested,
+        };
+        const ArbitrationResult arbitration =
+            ClaudeCommandArbiter::GetInstance().Route(std::move(arbitration_request));
+        if (arbitration.action == ArbitrationAction::Queue) {
+            return send_result(request, command_id, "queued", "", "202 Accepted");
+        }
+        if (arbitration.action == ArbitrationAction::Reject) {
+            return send_result(request, command_id, "rejected", arbitration.error_code, "409 Conflict");
+        }
+        return send_result(request, command_id, "accepted", "command_not_implemented",
                            "503 Service Unavailable");
     }
 
@@ -257,20 +275,6 @@ private:
         std::array<unsigned char, 32> provided{};
         return decode_hex(signature, provided.data(), provided.size()) &&
                constant_time_equal(expected.data(), provided.data(), expected.size());
-    }
-
-    static bool is_known_command(std::string_view type)
-    {
-        constexpr std::array<std::string_view, 8> commands = {
-            "get_status", "speak",       "set_head_pose", "run_action",
-            "set_emotion", "set_light",  "take_photo",    "restore_idle",
-        };
-        for (const auto command : commands) {
-            if (type == command) {
-                return true;
-            }
-        }
-        return false;
     }
 
     bool is_replay_locked(const std::string& command_id, const std::string& nonce, int64_t now_us)
