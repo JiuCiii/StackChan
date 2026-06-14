@@ -194,7 +194,7 @@ def main() -> int:
         markers = (
             "kMaxQueueEntries = 6",
             "kMaxSpeechQueueEntries = 3",
-            "kMaxQueuedSpeechBytes = 600",
+            "kMaxQueuedSpeechCharacters = 600",
             "kDefaultQueueTtlUs = 30LL * 1000 * 1000",
             '"queue_full"',
             '"speech_queue_full"',
@@ -203,7 +203,8 @@ def main() -> int:
             "state.queue.front()",
         )
         require(all(marker in arbiter for marker in markers), "bounded queue contract incomplete")
-        return "queue is bounded by count, speech count/bytes, TTL, and FIFO ready-pop"
+        require("request.speech_characters" in arbiter, "speech queue counts JSON bytes instead of characters")
+        return "queue is bounded by count, speech count/characters, TTL, and FIFO ready-pop"
 
     runner.run("bounded_fifo_and_expiry", queue_bounds)
 

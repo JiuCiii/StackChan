@@ -34,9 +34,12 @@ constexpr char kTag[] = "ClaudeAdapter";
 constexpr char kNamespace[] = "claude";
 constexpr char kDeviceKey[] = "device_key";
 constexpr char kCommandPath[] = "/claude/v1/command";
+constexpr char kSpeechPath[] = "/claude/v1/speech";
 constexpr uint16_t kServerPort = 8765;
 constexpr size_t kKeyHexLength = 64;
 constexpr size_t kMaxBodyBytes = 2048;
+constexpr size_t kMaxSpeechAudioBytes = 512 * 1024;
+constexpr size_t kMinSpeechAudioBytes = 64;
 constexpr size_t kMaxCommandIdBytes = 64;
 constexpr size_t kMaxNonceBytes = 64;
 constexpr int64_t kTimestampSkewSeconds = 60;
@@ -74,7 +77,7 @@ public:
         }
 
         httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-        config.max_uri_handlers = 2;
+        config.max_uri_handlers = 3;
         config.server_port = kServerPort;
         config.stack_size = 6144;
         config.lru_purge_enable = true;
@@ -100,6 +103,20 @@ public:
             return;
         }
 
+        httpd_uri_t speech_uri = {
+            .uri = kSpeechPath,
+            .method = HTTP_POST,
+            .handler = handle_speech,
+            .user_ctx = this,
+        };
+        if (httpd_register_uri_handler(server_, &speech_uri) != ESP_OK) {
+            httpd_stop(server_);
+            server_ = nullptr;
+            key_.fill(0);
+            ESP_LOGE(kTag, "Adapter disabled: speech endpoint registration failed");
+            return;
+        }
+
         ESP_LOGI(kTag, "Authenticated local adapter ready");
     }
 
@@ -107,6 +124,11 @@ private:
     static esp_err_t handle_command(httpd_req_t* request)
     {
         return static_cast<Adapter*>(request->user_ctx)->HandleCommand(request);
+    }
+
+    static esp_err_t handle_speech(httpd_req_t* request)
+    {
+        return static_cast<Adapter*>(request->user_ctx)->HandleSpeech(request);
     }
 
     esp_err_t HandleCommand(httpd_req_t* request)
@@ -186,6 +208,10 @@ private:
         if (command_type == CommandType::Unknown) {
             return send_result(request, command_id, "rejected", "unknown_command", "400 Bad Request");
         }
+        if (command_type == CommandType::Speak) {
+            return send_result(request, command_id, "rejected", "speech_endpoint_required",
+                               "400 Bad Request");
+        }
         const CommandValidationResult validation =
             ClaudeCommandExecutor::GetInstance().Validate(command_type, body);
         if (!validation.valid) {
@@ -223,6 +249,166 @@ private:
                                "503 Service Unavailable");
         }
         return send_result(request, command_id, "accepted", "", "202 Accepted");
+    }
+
+    esp_err_t HandleSpeech(httpd_req_t* request)
+    {
+        const int64_t now_us = esp_timer_get_time();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (blocked_until_us_ > now_us) {
+                return send_result(request, "", "rejected", "rate_limited", "429 Too Many Requests");
+            }
+        }
+
+        const size_t content_length = request->content_len > 0
+                                          ? static_cast<size_t>(request->content_len)
+                                          : 0;
+        if (content_length < 4 + kMinSpeechAudioBytes ||
+            content_length > 4 + kMaxBodyBytes + kMaxSpeechAudioBytes) {
+            return send_result(request, "", "rejected", "body_size_invalid", "400 Bad Request");
+        }
+
+        std::string command_id;
+        std::string timestamp_text;
+        std::string nonce;
+        std::string signature;
+        if (!read_header(request, "X-StackChan-Command-Id", kMaxCommandIdBytes, command_id) ||
+            !read_header(request, "X-StackChan-Timestamp", 20, timestamp_text) ||
+            !read_header(request, "X-StackChan-Nonce", kMaxNonceBytes, nonce) ||
+            !read_header(request, "X-StackChan-Signature", 64, signature) ||
+            !valid_token(command_id, 8, kMaxCommandIdBytes, false) ||
+            !valid_token(nonce, 16, kMaxNonceBytes, true)) {
+            record_auth_failure(now_us);
+            return send_result(request, command_id, "rejected", "authentication_failed", "401 Unauthorized");
+        }
+
+        std::array<uint8_t, 4> metadata_size_bytes{};
+        if (!recv_exact(request, metadata_size_bytes.data(), metadata_size_bytes.size())) {
+            return send_result(request, command_id, "error", "body_read_failed",
+                               "500 Internal Server Error");
+        }
+        const size_t metadata_size =
+            (static_cast<size_t>(metadata_size_bytes[0]) << 24) |
+            (static_cast<size_t>(metadata_size_bytes[1]) << 16) |
+            (static_cast<size_t>(metadata_size_bytes[2]) << 8) |
+            static_cast<size_t>(metadata_size_bytes[3]);
+        if (metadata_size == 0 || metadata_size > kMaxBodyBytes ||
+            metadata_size + 4 + kMinSpeechAudioBytes > content_length) {
+            return send_result(request, command_id, "rejected", "speech_envelope_invalid",
+                               "400 Bad Request");
+        }
+        const size_t audio_size = content_length - 4 - metadata_size;
+        if (audio_size > kMaxSpeechAudioBytes) {
+            return send_result(request, command_id, "rejected", "speech_audio_too_large",
+                               "400 Bad Request");
+        }
+
+        std::string metadata(metadata_size, '\0');
+        auto audio = SpeechAudioPayload::Create(audio_size);
+        if (!audio) {
+            return send_result(request, command_id, "error", "speech_audio_allocation_failed",
+                               "503 Service Unavailable");
+        }
+
+        mbedtls_sha256_context hash_context;
+        mbedtls_sha256_init(&hash_context);
+        mbedtls_sha256_starts(&hash_context, 0);
+        mbedtls_sha256_update(&hash_context, metadata_size_bytes.data(), metadata_size_bytes.size());
+        if (!recv_exact(request, reinterpret_cast<uint8_t*>(metadata.data()), metadata.size())) {
+            mbedtls_sha256_free(&hash_context);
+            return send_result(request, command_id, "error", "body_read_failed",
+                               "500 Internal Server Error");
+        }
+        mbedtls_sha256_update(&hash_context,
+                              reinterpret_cast<const unsigned char*>(metadata.data()), metadata.size());
+        if (!recv_exact(request, audio->data(), audio->size())) {
+            mbedtls_sha256_free(&hash_context);
+            return send_result(request, command_id, "error", "body_read_failed",
+                               "500 Internal Server Error");
+        }
+        mbedtls_sha256_update(&hash_context, audio->data(), audio->size());
+        std::array<unsigned char, 32> body_digest{};
+        mbedtls_sha256_finish(&hash_context, body_digest.data());
+        mbedtls_sha256_free(&hash_context);
+
+        int64_t timestamp = 0;
+        const std::time_t now = std::time(nullptr);
+        if (!parse_timestamp(timestamp_text, timestamp) || now < 1704067200 ||
+            std::llabs(static_cast<int64_t>(now) - timestamp) > kTimestampSkewSeconds ||
+            !verify_signature_digest(kSpeechPath, command_id, timestamp_text, nonce, signature,
+                                     body_digest)) {
+            record_auth_failure(now_us);
+            return send_result(request, command_id, "rejected", "authentication_failed", "401 Unauthorized");
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (is_replay_locked(command_id, nonce, now_us)) {
+                return send_result(request, command_id, "rejected", "replay_detected", "409 Conflict");
+            }
+            remember_locked(command_id, nonce, now_us);
+            failure_count_ = 0;
+            failure_window_started_us_ = 0;
+        }
+
+        cJSON* root = cJSON_ParseWithLength(metadata.data(), metadata.size());
+        cJSON* type = root != nullptr ? cJSON_GetObjectItemCaseSensitive(root, "type") : nullptr;
+        if (!cJSON_IsObject(root) || !cJSON_IsString(type) || type->valuestring == nullptr ||
+            std::strcmp(type->valuestring, "speak") != 0) {
+            cJSON_Delete(root);
+            return send_result(request, command_id, "rejected", "speech_envelope_invalid",
+                               "400 Bad Request");
+        }
+        cJSON* wake = cJSON_GetObjectItemCaseSensitive(root, "wake");
+        const bool wake_requested = cJSON_IsTrue(wake);
+        cJSON_Delete(root);
+
+        const CommandValidationResult validation =
+            ClaudeCommandExecutor::GetInstance().Validate(CommandType::Speak, metadata);
+        if (!validation.valid) {
+            return send_result(request, command_id, "rejected", validation.error_code, "400 Bad Request");
+        }
+        const char* audio_error = "";
+        if (!ClaudeCommandExecutor::GetInstance().ValidateSpeechAudio(*audio, audio_error)) {
+            return send_result(request, command_id, "rejected", audio_error, "400 Bad Request");
+        }
+
+        ArbitrationRequest arbitration_request = {
+            .command_id = command_id,
+            .type = CommandType::Speak,
+            .body = metadata,
+            .speech_audio = std::move(audio),
+            .speech_characters = validation.speech_characters,
+            .wake = wake_requested,
+            .ttl_ms = validation.ttl_ms,
+        };
+        const ArbitrationResult arbitration =
+            ClaudeCommandArbiter::GetInstance().Route(arbitration_request);
+        if (arbitration.action == ArbitrationAction::Queue) {
+            return send_result(request, command_id, "queued", "", "202 Accepted");
+        }
+        if (arbitration.action == ArbitrationAction::Reject) {
+            return send_result(request, command_id, "rejected", arbitration.error_code, "409 Conflict");
+        }
+        if (!ClaudeCommandExecutor::GetInstance().Dispatch(std::move(arbitration_request))) {
+            return send_result(request, command_id, "rejected", "speech_busy", "409 Conflict");
+        }
+        return send_result(request, command_id, "accepted", "", "202 Accepted");
+    }
+
+    static bool recv_exact(httpd_req_t* request, uint8_t* output, size_t size)
+    {
+        size_t received = 0;
+        while (received < size) {
+            const int result =
+                httpd_req_recv(request, reinterpret_cast<char*>(output + received), size - received);
+            if (result <= 0) {
+                return false;
+            }
+            received += static_cast<size_t>(result);
+        }
+        return true;
     }
 
     static bool read_header(httpd_req_t* request, const char* name, size_t max_length, std::string& output)
@@ -279,10 +465,26 @@ private:
             0) {
             return false;
         }
-
         const std::string body_hash = encode_hex(body_digest.data(), body_digest.size());
         const std::string canonical = std::string("POST\n") + kCommandPath + "\n" + command_id + "\n" + timestamp +
                                       "\n" + nonce + "\n" + body_hash;
+        return verify_canonical_signature(canonical, signature);
+    }
+
+    bool verify_signature_digest(const char* path, const std::string& command_id,
+                                 const std::string& timestamp, const std::string& nonce,
+                                 const std::string& signature,
+                                 const std::array<unsigned char, 32>& body_digest) const
+    {
+        const std::string body_hash = encode_hex(body_digest.data(), body_digest.size());
+        const std::string canonical = std::string("POST\n") + path + "\n" + command_id + "\n" + timestamp +
+                                      "\n" + nonce + "\n" + body_hash;
+        return verify_canonical_signature(canonical, signature);
+    }
+
+    bool verify_canonical_signature(const std::string& canonical,
+                                    const std::string& signature) const
+    {
         std::array<unsigned char, 32> expected{};
         const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
         if (md == nullptr ||

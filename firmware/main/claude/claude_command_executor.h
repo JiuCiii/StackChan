@@ -16,6 +16,7 @@ struct CommandValidationResult {
     bool valid = false;
     const char* error_code = "invalid_command";
     uint32_t ttl_ms = 30000;
+    size_t speech_characters = 0;
 };
 
 class ClaudeCommandExecutor {
@@ -24,6 +25,7 @@ public:
 
     void Init();
     CommandValidationResult Validate(CommandType type, std::string_view body) const;
+    bool ValidateSpeechAudio(const SpeechAudioPayload& audio, const char*& error_code) const;
     bool IsLowPowerLight(std::string_view body) const;
     bool Dispatch(ArbitrationRequest request);
 

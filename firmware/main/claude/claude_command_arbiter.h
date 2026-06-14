@@ -5,7 +5,9 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -42,10 +44,31 @@ enum class ArbitrationAction : uint8_t {
     Reject,
 };
 
+class SpeechAudioPayload {
+public:
+    static std::shared_ptr<SpeechAudioPayload> Create(size_t size);
+    ~SpeechAudioPayload();
+
+    SpeechAudioPayload(const SpeechAudioPayload&) = delete;
+    SpeechAudioPayload& operator=(const SpeechAudioPayload&) = delete;
+
+    uint8_t* data() { return data_; }
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+
+private:
+    SpeechAudioPayload(uint8_t* data, size_t size) : data_(data), size_(size) {}
+
+    uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+};
+
 struct ArbitrationRequest {
     std::string command_id;
     CommandType type = CommandType::Unknown;
     std::string body;
+    std::shared_ptr<SpeechAudioPayload> speech_audio;
+    size_t speech_characters = 0;
     bool wake = false;
     bool low_power_light = false;
     uint32_t ttl_ms = 30000;

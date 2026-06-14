@@ -6,6 +6,7 @@
 #include "claude_command_arbiter.h"
 
 #include <application.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <hal/hal.h>
@@ -22,7 +23,7 @@ namespace {
 constexpr char kTag[] = "ClaudeArbiter";
 constexpr size_t kMaxQueueEntries = 6;
 constexpr size_t kMaxSpeechQueueEntries = 3;
-constexpr size_t kMaxQueuedSpeechBytes = 600;
+constexpr size_t kMaxQueuedSpeechCharacters = 600;
 constexpr int64_t kDefaultQueueTtlUs = 30LL * 1000 * 1000;
 constexpr int64_t kHeadPetQueueTtlUs = 5LL * 1000 * 1000;
 
@@ -124,7 +125,7 @@ void remove_expired_locked(ArbiterData& state, int64_t now_us)
             continue;
         }
         if (it->request.type == CommandType::Speak) {
-            state.queued_speech_bytes -= it->request.body.size();
+            state.queued_speech_bytes -= it->request.speech_characters;
         }
         it = state.queue.erase(it);
     }
@@ -208,10 +209,10 @@ ArbitrationResult enqueue_locked(ArbiterData& state, ArbitrationRequest request,
             }
         }
         if (speech_entries >= kMaxSpeechQueueEntries ||
-            state.queued_speech_bytes + request.body.size() > kMaxQueuedSpeechBytes) {
+            state.queued_speech_bytes + request.speech_characters > kMaxQueuedSpeechCharacters) {
             return {ArbitrationAction::Reject, runtime_state, "speech_queue_full"};
         }
-        state.queued_speech_bytes += request.body.size();
+        state.queued_speech_bytes += request.speech_characters;
     }
 
     const int64_t ttl =
@@ -294,7 +295,7 @@ bool ClaudeCommandArbiter::PopNextReady(ArbitrationRequest& request)
     }
 
     if (queued.type == CommandType::Speak) {
-        state.queued_speech_bytes -= queued.body.size();
+        state.queued_speech_bytes -= queued.speech_characters;
     }
     request = std::move(state.queue.front().request);
     state.queue.pop_front();
@@ -440,6 +441,20 @@ void notify_external_app_control(bool active, uint32_t timeout_ms)
 void notify_sleep_state(bool active)
 {
     ClaudeCommandArbiter::GetInstance().SetSleeping(active);
+}
+
+std::shared_ptr<SpeechAudioPayload> SpeechAudioPayload::Create(size_t size)
+{
+    auto* buffer = static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buffer == nullptr) {
+        return {};
+    }
+    return std::shared_ptr<SpeechAudioPayload>(new SpeechAudioPayload(buffer, size));
+}
+
+SpeechAudioPayload::~SpeechAudioPayload()
+{
+    heap_caps_free(data_);
 }
 
 }  // namespace claude

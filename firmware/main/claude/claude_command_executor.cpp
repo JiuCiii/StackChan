@@ -12,12 +12,19 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
+#include <audio_service.h>
+#include <ogg_demuxer.h>
+#include <stackchan/modifiers/speaking.h>
 #include <stackchan/modifiers/timed.h>
 #include <stackchan/stackchan.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 
@@ -35,6 +42,9 @@ constexpr int kMinYawDegrees = -45;
 constexpr int kMaxYawDegrees = 45;
 constexpr int kMinSpeed = 100;
 constexpr int kMaxSpeed = 500;
+constexpr size_t kMaxSpeechCharacters = 300;
+constexpr size_t kMaxSpeechPackets = 1000;
+constexpr uint32_t kMaxSpeechPlaybackMs = 60000;
 
 struct Rgb {
     uint8_t r = 0;
@@ -45,14 +55,70 @@ struct Rgb {
 struct OwnedEffects {
     int emotion_modifier_id = -1;
     int light_modifier_id = -1;
+    int speech_modifier_id = -1;
     uint32_t emotion_generation = 0;
     uint32_t light_generation = 0;
+};
+
+struct SpeechWorkerState {
+    std::mutex mutex;
+    std::deque<ArbitrationRequest> work;
+    TaskHandle_t task = nullptr;
 };
 
 OwnedEffects& owned_effects()
 {
     static OwnedEffects effects;
     return effects;
+}
+
+SpeechWorkerState& speech_worker_state()
+{
+    static SpeechWorkerState state;
+    return state;
+}
+
+bool utf8_character_count(std::string_view text, size_t& character_count)
+{
+    character_count = 0;
+    for (size_t index = 0; index < text.size();) {
+        const uint8_t first = static_cast<uint8_t>(text[index]);
+        size_t width = 0;
+        uint32_t codepoint = 0;
+        if (first <= 0x7f) {
+            width = 1;
+            codepoint = first;
+        } else if ((first & 0xe0) == 0xc0) {
+            width = 2;
+            codepoint = first & 0x1f;
+        } else if ((first & 0xf0) == 0xe0) {
+            width = 3;
+            codepoint = first & 0x0f;
+        } else if ((first & 0xf8) == 0xf0) {
+            width = 4;
+            codepoint = first & 0x07;
+        } else {
+            return false;
+        }
+        if (index + width > text.size()) {
+            return false;
+        }
+        for (size_t offset = 1; offset < width; ++offset) {
+            const uint8_t continuation = static_cast<uint8_t>(text[index + offset]);
+            if ((continuation & 0xc0) != 0x80) {
+                return false;
+            }
+            codepoint = (codepoint << 6) | (continuation & 0x3f);
+        }
+        if ((width == 2 && codepoint < 0x80) || (width == 3 && codepoint < 0x800) ||
+            (width == 4 && codepoint < 0x10000) || codepoint > 0x10ffff ||
+            (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+            return false;
+        }
+        index += width;
+        ++character_count;
+    }
+    return true;
 }
 
 bool json_integer(cJSON* root, const char* name, int& value)
@@ -294,6 +360,121 @@ void execute_request(ArbitrationRequest request)
     cJSON_Delete(root);
 }
 
+bool original_audio_owns(DeviceState state)
+{
+    return state == kDeviceStateListening || state == kDeviceStateSpeaking;
+}
+
+bool blocked_audio_state(DeviceState state)
+{
+    return original_audio_owns(state) || state == kDeviceStateUpgrading ||
+           state == kDeviceStateActivating || state == kDeviceStateFatalError ||
+           state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
+           state == kDeviceStateAudioTesting;
+}
+
+void start_speech_modifier()
+{
+    Application::GetInstance().Schedule([]() {
+        auto& effects = owned_effects();
+        auto& stackchan = GetStackChan();
+        if (effects.speech_modifier_id >= 0) {
+            stackchan.removeModifier(effects.speech_modifier_id);
+        }
+        effects.speech_modifier_id =
+            stackchan.addModifier(std::make_unique<stackchan::SpeakingModifier>(kMaxSpeechPlaybackMs));
+    });
+}
+
+void stop_speech_modifier()
+{
+    Application::GetInstance().Schedule([]() {
+        auto& effects = owned_effects();
+        auto& stackchan = GetStackChan();
+        if (effects.speech_modifier_id >= 0) {
+            stackchan.removeModifier(effects.speech_modifier_id);
+            effects.speech_modifier_id = -1;
+        }
+        if (stackchan.hasAvatar()) {
+            stackchan.avatar().mouth().setWeight(0);
+        }
+    });
+}
+
+void speech_worker(void*)
+{
+    auto& worker = speech_worker_state();
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        ArbitrationRequest request;
+        {
+            std::lock_guard<std::mutex> lock(worker.mutex);
+            if (worker.work.empty()) {
+                continue;
+            }
+            request = std::move(worker.work.front());
+            worker.work.pop_front();
+        }
+
+        auto& app = Application::GetInstance();
+        if (original_audio_owns(app.GetDeviceState())) {
+            ClaudeCommandArbiter::GetInstance().SetClaudeSpeaking(false);
+            const ArbitrationResult rerouted =
+                ClaudeCommandArbiter::GetInstance().Route(std::move(request));
+            ESP_LOGI(kTag, "Speech yielded before playback: action=%s",
+                     arbitration_action_name(rerouted.action));
+            continue;
+        }
+
+        if (!request.speech_audio) {
+            ClaudeCommandArbiter::GetInstance().SetClaudeSpeaking(false);
+            ESP_LOGE(kTag, "Speech payload missing: id=%s", request.command_id.c_str());
+            continue;
+        }
+
+        start_speech_modifier();
+        bool preempted = false;
+        const int64_t started_at_us = esp_timer_get_time();
+        auto demuxer = std::unique_ptr<OggDemuxer>(new (std::nothrow) OggDemuxer());
+        if (!demuxer) {
+            stop_speech_modifier();
+            ClaudeCommandArbiter::GetInstance().SetClaudeSpeaking(false);
+            ESP_LOGE(kTag, "Speech demuxer allocation failed: id=%s", request.command_id.c_str());
+            continue;
+        }
+        demuxer->OnDemuxerFinished([&](const uint8_t* data, int sample_rate, size_t size) {
+            if (preempted) {
+                return;
+            }
+            const DeviceState state = app.GetDeviceState();
+            if (blocked_audio_state(state) ||
+                esp_timer_get_time() - started_at_us >
+                    static_cast<int64_t>(kMaxSpeechPlaybackMs) * 1000) {
+                preempted = true;
+                return;
+            }
+
+            auto packet = std::make_unique<AudioStreamPacket>();
+            packet->sample_rate = sample_rate;
+            packet->frame_duration = 60;
+            packet->payload.resize(size);
+            std::memcpy(packet->payload.data(), data, size);
+            if (!app.GetAudioService().PushPacketToDecodeQueue(std::move(packet), true)) {
+                preempted = true;
+            }
+        });
+        demuxer->Process(request.speech_audio->data(), request.speech_audio->size());
+        if (!preempted && !original_audio_owns(app.GetDeviceState())) {
+            app.GetAudioService().WaitForPlaybackQueueEmpty();
+        }
+
+        stop_speech_modifier();
+        ClaudeCommandArbiter::GetInstance().SetClaudeSpeaking(false);
+        ESP_LOGI(kTag, "Speech finished: id=%s preempted=%d", request.command_id.c_str(), preempted);
+    }
+}
+
 void queue_worker(void*)
 {
     while (true) {
@@ -322,6 +503,12 @@ void ClaudeCommandExecutor::Init()
     initialized = true;
     xTaskCreatePinnedToCoreWithCaps(queue_worker, "claude_queue", 3072, nullptr, 1, nullptr, 0,
                                     MALLOC_CAP_SPIRAM);
+    auto& worker = speech_worker_state();
+    if (xTaskCreatePinnedToCoreWithCaps(speech_worker, "claude_speech", 4096, nullptr, 2,
+                                        &worker.task, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        worker.task = nullptr;
+        ESP_LOGE(kTag, "Speech worker unavailable");
+    }
     ESP_LOGI(kTag, "Command executor ready");
 }
 
@@ -342,7 +529,16 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
 
     bool valid = false;
     const char* error = "invalid_parameters";
+    size_t speech_characters = 0;
     switch (type) {
+        case CommandType::Speak: {
+            cJSON* text = cJSON_GetObjectItemCaseSensitive(root, "text");
+            valid = cJSON_IsString(text) && text->valuestring != nullptr &&
+                    utf8_character_count(text->valuestring, speech_characters) &&
+                    speech_characters > 0 && speech_characters <= kMaxSpeechCharacters;
+            error = valid ? "" : "speech_text_invalid";
+            break;
+        }
         case CommandType::SetHeadPose: {
             int yaw = 0;
             int pitch = 0;
@@ -383,7 +579,41 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
     }
 
     cJSON_Delete(root);
-    return {valid, valid ? "" : error, ttl_ms};
+    return {valid, valid ? "" : error, ttl_ms, speech_characters};
+}
+
+bool ClaudeCommandExecutor::ValidateSpeechAudio(const SpeechAudioPayload& audio,
+                                                const char*& error_code) const
+{
+    if (audio.size() < 64 || std::memcmp(audio.data(), "OggS", 4) != 0) {
+        error_code = "speech_audio_invalid";
+        return false;
+    }
+
+    size_t packet_count = 0;
+    bool invalid_packet = false;
+    auto demuxer = std::unique_ptr<OggDemuxer>(new (std::nothrow) OggDemuxer());
+    if (!demuxer) {
+        error_code = "speech_audio_allocation_failed";
+        return false;
+    }
+    demuxer->OnDemuxerFinished([&](const uint8_t*, int sample_rate, size_t size) {
+        if (size == 0 || size > 8192 || (sample_rate != 16000 && sample_rate != 24000 &&
+                                         sample_rate != 48000)) {
+            invalid_packet = true;
+            return;
+        }
+        ++packet_count;
+    });
+    const size_t processed = demuxer->Process(audio.data(), audio.size());
+    if (processed != audio.size() || invalid_packet || packet_count == 0 ||
+        packet_count > kMaxSpeechPackets) {
+        error_code = packet_count > kMaxSpeechPackets ? "speech_audio_too_long"
+                                                       : "speech_audio_invalid";
+        return false;
+    }
+    error_code = "";
+    return true;
 }
 
 bool ClaudeCommandExecutor::IsLowPowerLight(std::string_view body) const
@@ -400,6 +630,25 @@ bool ClaudeCommandExecutor::IsLowPowerLight(std::string_view body) const
 bool ClaudeCommandExecutor::Dispatch(ArbitrationRequest request)
 {
     switch (request.type) {
+        case CommandType::Speak: {
+            if (!request.speech_audio) {
+                return false;
+            }
+            auto& worker = speech_worker_state();
+            if (worker.task == nullptr) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(worker.mutex);
+                if (!worker.work.empty()) {
+                    return false;
+                }
+                ClaudeCommandArbiter::GetInstance().SetClaudeSpeaking(true);
+                worker.work.push_back(std::move(request));
+            }
+            xTaskNotifyGive(worker.task);
+            return true;
+        }
         case CommandType::SetHeadPose:
         case CommandType::SetEmotion:
         case CommandType::SetLight:

@@ -156,10 +156,101 @@ def main() -> int:
 
     runner.run("safe_initialization_order", init_order)
 
+    def speech_transport_is_bounded_and_authenticated() -> str:
+        markers = (
+            'kSpeechPath[] = "/claude/v1/speech"',
+            "kMaxSpeechAudioBytes = 512 * 1024",
+            "verify_signature_digest(kSpeechPath",
+            "is_replay_locked(command_id, nonce, now_us)",
+            "SpeechAudioPayload::Create(audio_size)",
+            "MALLOC_CAP_SPIRAM",
+        )
+        require(all(marker in adapter + arbiter for marker in markers),
+                "bounded authenticated PSRAM speech upload is incomplete")
+        require("voice_url" not in adapter and "esp_http_client" not in adapter,
+                "speech endpoint accepts or downloads an arbitrary URL")
+        require('"speech_endpoint_required"' in adapter,
+                "text-only command endpoint can bypass the authenticated audio envelope")
+        return "fixed HMAC/replay-protected OGG upload is capped at 512 KiB and stored in PSRAM"
+
+    runner.run("speech_transport_bounded_authenticated_no_url", speech_transport_is_bounded_and_authenticated)
+
+    def speech_text_contract() -> str:
+        markers = (
+            "kMaxSpeechCharacters = 300",
+            "utf8_character_count",
+            '"speech_text_invalid"',
+            "speech_characters > 0",
+            "speech_characters <= kMaxSpeechCharacters",
+        )
+        require(all(marker in executor for marker in markers), "UTF-8 text contract is incomplete")
+        require("kMaxSpeechQueueEntries = 3" in arbiter, "three-entry speech FIFO cap missing")
+        require("kMaxQueuedSpeechCharacters = 600" in arbiter, "600-character FIFO cap missing")
+        require("state.queue.front()" in arbiter, "speech queue is not FIFO")
+        return "speech accepts 1-300 valid UTF-8 characters and queues at most 3/600 characters FIFO"
+
+    runner.run("speech_utf8_and_fifo_limits", speech_text_contract)
+
+    def ogg_duration_contract() -> str:
+        markers = (
+            'std::memcmp(audio.data(), "OggS", 4)',
+            "kMaxSpeechPackets = 1000",
+            '"speech_audio_too_long"',
+            "packet_count > kMaxSpeechPackets",
+            "packet->frame_duration = 60",
+            "new (std::nothrow) OggDemuxer()",
+        )
+        require(all(marker in executor for marker in markers), "OGG/Opus duration validation missing")
+        require("OggDemuxer demuxer;" not in executor,
+                "8 KiB OGG demuxer buffer is allocated on a bounded task stack")
+        return "only validated OGG/Opus of at most 1000 x 60 ms packets reaches the stock decoder"
+
+    runner.run("speech_ogg_opus_and_60_second_limit", ogg_duration_contract)
+
+    def stock_audio_path_and_single_owner() -> str:
+        require("PushPacketToDecodeQueue" in executor, "stock audio decode queue is not reused")
+        require("SetClaudeSpeaking(true)" in executor and "SetClaudeSpeaking(false)" in executor,
+                "Claude audio ownership lifecycle missing")
+        require("worker.work.empty()" in executor, "more than one Claude speaker can start")
+        require("SpeakingModifier" in executor, "stock speaking modifier is not reused")
+        return "one Claude owner feeds the stock Opus queue and owns one stock SpeakingModifier"
+
+    runner.run("single_speaker_stock_audio_path", stock_audio_path_and_single_owner)
+
+    def original_ai_preempts() -> str:
+        markers = (
+            "kDeviceStateListening",
+            "kDeviceStateSpeaking",
+            "original_audio_owns(app.GetDeviceState())",
+            "blocked_audio_state(state)",
+            "Speech yielded before playback",
+        )
+        require(all(marker in executor for marker in markers), "original AI preemption checks missing")
+        require("ResetDecoder(" not in executor,
+                "Claude directly resets the shared decoder and may clear original AI audio")
+        return "Listening/Speaking queues or preempts Claude without Claude resetting shared audio"
+
+    runner.run("original_ai_priority_and_listening_block", original_ai_preempts)
+
+    def bridge_disconnect_is_non_destructive() -> str:
+        forbidden = (
+            "OnDisconnected",
+            "CloseAudioChannel",
+            "ResetProtocol",
+            "SetDeviceState",
+            "ResetDecoder(",
+        )
+        require(not any(marker in adapter for marker in forbidden),
+                "adapter changes original state when the Bridge disconnects")
+        require("ResetDecoder(" not in executor, "speech cleanup clears original decoder state")
+        return "partial/disconnected uploads are discarded without touching original audio or device state"
+
+    runner.run("bridge_disconnect_preserves_original_audio_state", bridge_disconnect_is_non_destructive)
+
     def unsupported_stays_closed() -> str:
         require('"command_not_implemented"' in executor and '"command_not_implemented"' in adapter,
                 "unimplemented commands do not fail closed")
-        return "later command groups remain unavailable rather than falling through"
+        return "action and camera groups remain unavailable rather than falling through"
 
     runner.run("later_command_groups_remain_closed", unsupported_stays_closed)
 
