@@ -11,6 +11,7 @@
 #include <hal/hal.h>
 
 #include <array>
+#include <algorithm>
 #include <deque>
 #include <mutex>
 #include <utility>
@@ -179,6 +180,22 @@ ArbitrationResult enqueue_locked(ArbiterData& state, ArbitrationRequest request,
                                  int64_t now_us)
 {
     remove_expired_locked(state, now_us);
+
+    if (request.type == CommandType::SetHeadPose || request.type == CommandType::SetEmotion ||
+        request.type == CommandType::SetLight) {
+        for (auto it = state.queue.begin(); it != state.queue.end(); ++it) {
+            if (it->request.type == request.type) {
+                const int64_t requested_ttl_us = static_cast<int64_t>(request.ttl_ms) * 1000;
+                *it = {std::move(request),
+                       now_us + std::min<int64_t>(
+                                    runtime_state == RuntimeState::HeadPet ? kHeadPetQueueTtlUs
+                                                                          : kDefaultQueueTtlUs,
+                                    requested_ttl_us)};
+                return {ArbitrationAction::Queue, runtime_state, ""};
+            }
+        }
+    }
+
     if (state.queue.size() >= kMaxQueueEntries) {
         return {ArbitrationAction::Reject, runtime_state, "queue_full"};
     }
@@ -197,7 +214,9 @@ ArbitrationResult enqueue_locked(ArbiterData& state, ArbitrationRequest request,
         state.queued_speech_bytes += request.body.size();
     }
 
-    const int64_t ttl = runtime_state == RuntimeState::HeadPet ? kHeadPetQueueTtlUs : kDefaultQueueTtlUs;
+    const int64_t ttl =
+        std::min<int64_t>(runtime_state == RuntimeState::HeadPet ? kHeadPetQueueTtlUs : kDefaultQueueTtlUs,
+                          static_cast<int64_t>(request.ttl_ms) * 1000);
     state.queue.push_back({std::move(request), now_us + ttl});
     return {ArbitrationAction::Queue, runtime_state, ""};
 }
@@ -268,6 +287,9 @@ bool ClaudeCommandArbiter::PopNextReady(ArbitrationRequest& request)
     const ArbitrationRequest& queued = state.queue.front().request;
     const ArbitrationResult result = Evaluate(runtime_state, queued.type, queued.wake, state.camera_busy);
     if (result.action != ArbitrationAction::Execute && result.action != ArbitrationAction::Merge) {
+        return false;
+    }
+    if (std::string_view(result.error_code) == "low_power_limited" && !queued.low_power_light) {
         return false;
     }
 

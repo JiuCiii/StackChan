@@ -47,6 +47,8 @@ struct ArbitrationRequest {
     CommandType type = CommandType::Unknown;
     std::string body;
     bool wake = false;
+    bool low_power_light = false;
+    uint32_t ttl_ms = 30000;
 };
 
 struct ArbitrationResult {

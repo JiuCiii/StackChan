@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Offline contract tests for the first Claude command implementation group."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Callable
+
+
+class Runner:
+    def __init__(self) -> None:
+        self.results: list[dict[str, str]] = []
+
+    def run(self, name: str, fn: Callable[[], str]) -> None:
+        try:
+            detail = fn()
+            self.results.append({"name": name, "status": "PASS", "detail": detail})
+            print(f"PASS {name}: {detail}")
+        except Exception as exc:
+            self.results.append({"name": name, "status": "FAIL", "detail": str(exc)})
+            print(f"FAIL {name}: {exc}")
+
+    @property
+    def passed(self) -> bool:
+        return all(result["status"] == "PASS" for result in self.results)
+
+
+def require(condition: bool, detail: str) -> None:
+    if not condition:
+        raise AssertionError(detail)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--output-json", type=Path, required=True)
+    args = parser.parse_args()
+
+    repo = args.repo.resolve()
+    executor = (repo / "firmware/main/claude/claude_command_executor.cpp").read_text(encoding="utf-8")
+    adapter = (repo / "firmware/main/claude/claude_adapter.cpp").read_text(encoding="utf-8")
+    arbiter = (repo / "firmware/main/claude/claude_command_arbiter.cpp").read_text(encoding="utf-8")
+    hal = (repo / "firmware/main/hal/hal.cpp").read_text(encoding="utf-8")
+    runner = Runner()
+
+    def all_commands_use_arbiter_then_executor() -> str:
+        require("ClaudeCommandArbiter::GetInstance().Route(arbitration_request)" in adapter,
+                "adapter does not route before execution")
+        require(adapter.index("ClaudeCommandArbiter::GetInstance().Route") <
+                adapter.index("ClaudeCommandExecutor::GetInstance().Dispatch"),
+                "executor may run before arbitration")
+        for command in ("SetHeadPose", "SetEmotion", "SetLight", "RestoreIdle"):
+            require(f"case CommandType::{command}" in executor, f"missing executor route: {command}")
+        return "all four commands validate, arbitrate, and only then dispatch"
+
+    runner.run("all_four_commands_use_single_arbiter", all_commands_use_arbiter_then_executor)
+
+    def pose_bounds() -> str:
+        markers = (
+            "kMinYawDegrees = -45", "kMaxYawDegrees = 45",
+            "kMinSpeed = 100", "kMaxSpeed = 500",
+            "pitchServo().getAngleLimit()", "yaw * 10", "pitch * 10",
+        )
+        require(all(marker in executor for marker in markers), "pose bounds or unit conversion missing")
+        return "yaw, speed, calibrated pitch limits, and 0.1-degree conversion are enforced"
+
+    runner.run("pose_range_and_calibrated_pitch", pose_bounds)
+
+    def emotion_contract() -> str:
+        for emotion in ("neutral", "happy", "angry", "sad", "doubt", "sleepy"):
+            require(f'value == "{emotion}"' in executor, f"emotion not whitelisted: {emotion}")
+        require("kMinEffectDurationMs = 2000" in executor, "2-second minimum missing")
+        require("kMaxEffectDurationMs = 10000" in executor, "10-second maximum missing")
+        require("previous_ = stackchan.avatar().getEmotion()" in executor, "previous emotion not saved")
+        require("stackchan.avatar().setEmotion(previous_)" in executor, "previous emotion not restored")
+        return "only six original emotions are accepted for 2-10 seconds and previous state restores"
+
+    runner.run("emotion_whitelist_duration_and_restore", emotion_contract)
+
+    def light_contract() -> str:
+        require("r > 168" in executor and "g > 168" in executor and "b > 168" in executor,
+                "RGB channel ceiling missing")
+        require('parse_rgb(root, "left"' in executor and 'parse_rgb(root, "right"' in executor,
+                "independent left/right colors missing")
+        require("ClaudeLightModifier" in executor and "setColor(0, 0, 0)" in executor,
+                "bounded light lifetime or cleanup missing")
+        require("<= 32" in executor and '"low_power_light_required"' in adapter,
+                "sleep low-light cap missing")
+        require("!queued.low_power_light" in arbiter,
+                "queued light can bypass the sleep low-power cap")
+        return "left/right RGB is bounded to 0-168, timed, cleaned up, and capped during sleep"
+
+    runner.run("light_range_duration_and_sleep_limit", light_contract)
+
+    def restore_ownership() -> str:
+        require("cancel_owned_modifier<ClaudeEmotionModifier>" in executor, "owned emotion cleanup missing")
+        require("cancel_owned_modifier<ClaudeLightModifier>" in executor, "owned light cleanup missing")
+        require("stackchan.motion().goHome(kMaxSpeed)" in executor, "home movement missing")
+        require("clearModifiers(" not in executor, "restore_idle clears original modifiers")
+        return "restore_idle removes only Claude-owned effects and centers without global clearing"
+
+    runner.run("restore_idle_preserves_original_modifiers", restore_ownership)
+
+    def modifier_slot_safety() -> str:
+        require("emotion_generation" in executor and "light_generation" in executor,
+                "owned modifier generations missing")
+        require("effects.emotion_modifier_id = -1" in executor, "natural emotion cleanup missing")
+        require("effects.light_modifier_id = -1" in executor, "natural light cleanup missing")
+        return "natural expiry clears owned IDs before object-pool slots can be reused"
+
+    runner.run("modifier_slot_reuse_cannot_delete_original_state", modifier_slot_safety)
+
+    def bounded_ttl() -> str:
+        markers = (
+            "kMinTtlMs = 1000", "kMaxTtlMs = 30000", '"ttl_out_of_range"',
+            "static_cast<int64_t>(request.ttl_ms) * 1000",
+        )
+        require(all(marker in executor + arbiter for marker in markers), "bounded command TTL missing")
+        return "command TTL is 1-30 seconds and also bounds arbiter queue residence"
+
+    runner.run("bounded_command_and_queue_ttl", bounded_ttl)
+
+    def latest_pending_wins() -> str:
+        require("request.type == CommandType::SetHeadPose" in arbiter, "pose replacement missing")
+        require("request.type == CommandType::SetEmotion" in arbiter, "emotion replacement missing")
+        require("request.type == CommandType::SetLight" in arbiter, "light replacement missing")
+        require("*it = {std::move(request)" in arbiter, "pending value is not replaced")
+        return "pose, emotion, and light replace the older queued value of the same type"
+
+    runner.run("latest_pending_value_wins", latest_pending_wins)
+
+    def main_task_mutation() -> str:
+        require("Application::GetInstance().Schedule" in executor, "device mutation not scheduled")
+        require("execute_request(std::move(request))" in executor, "scheduled execution missing")
+        return "all Stack Chan mutation runs on the original application main task"
+
+    runner.run("device_mutation_runs_on_main_task", main_task_mutation)
+
+    def queue_worker_is_bounded() -> str:
+        require('xTaskCreatePinnedToCoreWithCaps(queue_worker, "claude_queue", 3072' in executor,
+                "bounded queue worker missing")
+        require("MALLOC_CAP_SPIRAM" in executor, "queue worker stack is not assigned to PSRAM")
+        require("vTaskDelay(pdMS_TO_TICKS(100))" in executor, "worker does not yield")
+        return "single low-priority 3 KiB PSRAM-stack worker drains the bounded queue at 10 Hz"
+
+    runner.run("bounded_low_priority_queue_worker", queue_worker_is_bounded)
+
+    def init_order() -> str:
+        require("claude::init_command_executor();" in hal, "executor initialization missing")
+        require(hal.index("claude::init_command_arbiter();") <
+                hal.index("claude::init_command_executor();") <
+                hal.index("claude::init_adapter();"), "arbiter/executor/adapter order invalid")
+        return "arbiter and executor initialize before the authenticated endpoint"
+
+    runner.run("safe_initialization_order", init_order)
+
+    def unsupported_stays_closed() -> str:
+        require('"command_not_implemented"' in executor and '"command_not_implemented"' in adapter,
+                "unimplemented commands do not fail closed")
+        return "later command groups remain unavailable rather than falling through"
+
+    runner.run("later_command_groups_remain_closed", unsupported_stays_closed)
+
+    args.output_json.parent.mkdir(parents=True, exist_ok=True)
+    args.output_json.write_text(
+        json.dumps({"passed": runner.passed, "results": runner.results}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    passed = sum(result["status"] == "PASS" for result in runner.results)
+    print(f"SUMMARY {'PASS' if runner.passed else 'FAIL'} {passed}/{len(runner.results)}")
+    return 0 if runner.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

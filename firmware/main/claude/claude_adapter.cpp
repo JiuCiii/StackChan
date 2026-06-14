@@ -5,6 +5,7 @@
  */
 #include "claude_adapter.h"
 #include "claude_command_arbiter.h"
+#include "claude_command_executor.h"
 
 #include <cJSON.h>
 #include <esp_http_server.h>
@@ -185,6 +186,14 @@ private:
         if (command_type == CommandType::Unknown) {
             return send_result(request, command_id, "rejected", "unknown_command", "400 Bad Request");
         }
+        const CommandValidationResult validation =
+            ClaudeCommandExecutor::GetInstance().Validate(command_type, body);
+        if (!validation.valid) {
+            const char* status = std::strcmp(validation.error_code, "command_not_implemented") == 0
+                                     ? "503 Service Unavailable"
+                                     : "400 Bad Request";
+            return send_result(request, command_id, "rejected", validation.error_code, status);
+        }
 
         ESP_LOGI(kTag, "Command authenticated: id=%s", command_id.c_str());
         ArbitrationRequest arbitration_request = {
@@ -192,17 +201,28 @@ private:
             .type = command_type,
             .body = body,
             .wake = wake_requested,
+            .low_power_light = command_type == CommandType::SetLight &&
+                               ClaudeCommandExecutor::GetInstance().IsLowPowerLight(body),
+            .ttl_ms = validation.ttl_ms,
         };
         const ArbitrationResult arbitration =
-            ClaudeCommandArbiter::GetInstance().Route(std::move(arbitration_request));
+            ClaudeCommandArbiter::GetInstance().Route(arbitration_request);
         if (arbitration.action == ArbitrationAction::Queue) {
             return send_result(request, command_id, "queued", "", "202 Accepted");
         }
         if (arbitration.action == ArbitrationAction::Reject) {
             return send_result(request, command_id, "rejected", arbitration.error_code, "409 Conflict");
         }
-        return send_result(request, command_id, "accepted", "command_not_implemented",
-                           "503 Service Unavailable");
+        if (std::strcmp(arbitration.error_code, "low_power_limited") == 0 &&
+            !arbitration_request.low_power_light) {
+            return send_result(request, command_id, "rejected", "low_power_light_required",
+                               "409 Conflict");
+        }
+        if (!ClaudeCommandExecutor::GetInstance().Dispatch(std::move(arbitration_request))) {
+            return send_result(request, command_id, "rejected", "command_not_implemented",
+                               "503 Service Unavailable");
+        }
+        return send_result(request, command_id, "accepted", "", "202 Accepted");
     }
 
     static bool read_header(httpd_req_t* request, const char* name, size_t max_length, std::string& output)
