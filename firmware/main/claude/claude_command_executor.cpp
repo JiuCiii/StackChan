@@ -629,6 +629,9 @@ CommandValidationResult ClaudeCommandExecutor::Validate(CommandType type, std::s
     size_t speech_characters = 0;
     bool action_cancel = false;
     switch (type) {
+        case CommandType::GetStatus:
+            valid = true;
+            break;
         case CommandType::Speak: {
             cJSON* text = cJSON_GetObjectItemCaseSensitive(root, "text");
             valid = cJSON_IsString(text) && text->valuestring != nullptr &&

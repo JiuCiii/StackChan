@@ -409,6 +409,13 @@ void ClaudeCommandArbiter::SetSleeping(bool active)
     state.sleeping = active;
 }
 
+RuntimeState ClaudeCommandArbiter::CurrentRuntimeState()
+{
+    auto& state = data();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return current_state_locked(state, esp_timer_get_time());
+}
+
 CommandType parse_command_type(std::string_view type)
 {
     if (type == "get_status") return CommandType::GetStatus;

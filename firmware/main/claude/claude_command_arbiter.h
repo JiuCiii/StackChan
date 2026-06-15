@@ -95,6 +95,7 @@ public:
     void SetExternalDance(bool active, uint32_t timeout_ms = 0);
     void SetExternalAppControl(bool active, uint32_t timeout_ms = 0);
     void SetSleeping(bool active);
+    RuntimeState CurrentRuntimeState();
 
     static ArbitrationResult Evaluate(RuntimeState state, CommandType type, bool wake, bool camera_busy = false);
 

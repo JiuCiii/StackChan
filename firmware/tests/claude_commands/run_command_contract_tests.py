@@ -61,6 +61,30 @@ def main() -> int:
 
     runner.run("all_commands_use_single_arbiter", all_commands_use_arbiter_then_executor)
 
+    def get_status_is_bounded_and_read_only() -> str:
+        markers = (
+            "if (command_type == CommandType::GetStatus)",
+            "send_status(request, command_id)",
+            '"final_state\\":\\"done\\"',
+            '"firmware_version\\":\\"1.4.2\\"',
+            "CurrentRuntimeState()",
+            "getCurrentYawAngle()",
+            "getCurrentPitchAngle()",
+            "getBatteryLevel()",
+            "isBatteryCharging()",
+        )
+        require(all(marker in adapter for marker in markers),
+                "get_status read-only response contract incomplete")
+        status_body = adapter.split("static esp_err_t send_status", 1)[1].split(
+            "static bool is_hex", 1
+        )[0]
+        for forbidden in ("Dispatch(", "Schedule(", "addModifier(", "goHome(", "setColor("):
+            require(forbidden not in status_body, f"get_status mutates device state: {forbidden}")
+        require("char response[512]" in status_body, "status response is not bounded to 512 bytes")
+        return "get_status returns bounded firmware, runtime, pose, and battery data without mutation"
+
+    runner.run("get_status_bounded_read_only_response", get_status_is_bounded_and_read_only)
+
     def action_whitelist_and_original_sequences() -> str:
         for action, sequence in (
             ("happy", "Happy"),

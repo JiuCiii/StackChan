@@ -7,6 +7,7 @@
 #include "claude_camera_capture.h"
 #include "claude_command_arbiter.h"
 #include "claude_command_executor.h"
+#include "hal/hal.h"
 
 #include <cJSON.h>
 #include <esp_http_server.h>
@@ -15,6 +16,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/sha256.h>
 #include <settings.h>
+#include <stackchan/stackchan.h>
 
 #include <array>
 #include <cerrno>
@@ -249,6 +251,9 @@ private:
         }
         if (command_type == CommandType::TakePhoto) {
             return ClaudeCameraCapture::GetInstance().Handle(request, command_id);
+        }
+        if (command_type == CommandType::GetStatus) {
+            return send_status(request, command_id);
         }
         if (!ClaudeCommandExecutor::GetInstance().Dispatch(std::move(arbitration_request))) {
             return send_result(request, command_id, "rejected", "command_not_implemented",
@@ -553,6 +558,28 @@ private:
                           command_id.c_str(), accepted_at, state, error_code);
         httpd_resp_set_type(request, "application/json");
         httpd_resp_set_status(request, status);
+        return httpd_resp_send(request, response, length > 0 ? length : 0);
+    }
+
+    static esp_err_t send_status(httpd_req_t* request, const std::string& command_id)
+    {
+        auto& motion = GetStackChan().motion();
+        const RuntimeState runtime_state =
+            ClaudeCommandArbiter::GetInstance().CurrentRuntimeState();
+        char response[512];
+        const long long accepted_at = static_cast<long long>(std::time(nullptr));
+        const int length = std::snprintf(
+            response, sizeof(response),
+            "{\"command_id\":\"%s\",\"accepted_at\":%lld,\"final_state\":\"done\","
+            "\"error_code\":\"\",\"result\":{\"firmware_version\":\"1.4.2\","
+            "\"runtime_state\":\"%s\",\"yaw\":%d,\"pitch\":%d,\"battery_percent\":%u,"
+            "\"charging\":%s}}",
+            command_id.c_str(), accepted_at, runtime_state_name(runtime_state),
+            motion.getCurrentYawAngle() / 10, motion.getCurrentPitchAngle() / 10,
+            static_cast<unsigned>(GetHAL().getBatteryLevel()),
+            GetHAL().isBatteryCharging() ? "true" : "false");
+        httpd_resp_set_type(request, "application/json");
+        httpd_resp_set_status(request, "200 OK");
         return httpd_resp_send(request, response, length > 0 ? length : 0);
     }
 
