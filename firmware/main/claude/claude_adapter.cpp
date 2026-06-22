@@ -550,12 +550,14 @@ private:
                                  const char* error_code, const char* status)
     {
         char response[256];
-        const long long accepted_at = static_cast<long long>(std::time(nullptr));
+        const std::string accepted_at = std::to_string(static_cast<int64_t>(std::time(nullptr)));
+        const char* safe_state = state != nullptr ? state : "";
+        const char* safe_error_code = error_code != nullptr ? error_code : "";
         const int length =
             std::snprintf(response, sizeof(response),
-                          "{\"command_id\":\"%s\",\"accepted_at\":%lld,\"final_state\":\"%s\","
+                          "{\"command_id\":\"%s\",\"accepted_at\":%s,\"final_state\":\"%s\","
                           "\"error_code\":\"%s\"}",
-                          command_id.c_str(), accepted_at, state, error_code);
+                          command_id.c_str(), accepted_at.c_str(), safe_state, safe_error_code);
         httpd_resp_set_type(request, "application/json");
         httpd_resp_set_status(request, status);
         return httpd_resp_send(request, response, length > 0 ? length : 0);
